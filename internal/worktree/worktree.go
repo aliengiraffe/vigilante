@@ -25,11 +25,39 @@ type Worktree struct {
 	Path               string
 	Branch             string
 	ReusedRemoteBranch string
+	// Backend names the worktree manager that produced Path: BackendGit or
+	// BackendTreehouse.
+	Backend string
+	// BackendReason explains why Backend was selected, for diagnostics.
+	BackendReason string
+	// Lease is the pooled allocation the worktree lives in. It is nil for
+	// worktrees Vigilante created directly with git.
+	Lease *state.WorktreeLease
 }
 
 var nonAlnumPattern = regexp.MustCompile(`[^a-z0-9]+`)
 
+// CreateIssueWorktree allocates a worktree for an issue with the selected
+// backend: a leased Treehouse pool slot when a compatible executable is
+// available, or a git worktree under the repository's .worktrees directory.
+//
+// When the returned error is a *HeldAllocationError, a pooled slot is still
+// leased and its ownership must be recorded so it can be released later.
 func CreateIssueWorktree(ctx context.Context, runner environment.Runner, target state.WatchTarget, issueNumber int, issueTitle string) (Worktree, error) {
+	selection, err := SelectBackend(ctx, runner)
+	if err != nil {
+		return Worktree{}, err
+	}
+	if selection.Backend == BackendTreehouse {
+		return createTreehouseIssueWorktree(ctx, runner, target, issueNumber, issueTitle, selection)
+	}
+	wt, err := createGitIssueWorktree(ctx, runner, target, issueNumber, issueTitle)
+	wt.Backend = BackendGit
+	wt.BackendReason = selection.Reason
+	return wt, err
+}
+
+func createGitIssueWorktree(ctx context.Context, runner environment.Runner, target state.WatchTarget, issueNumber int, issueTitle string) (Worktree, error) {
 	branch := IssueBranchName(issueNumber, issueTitle)
 	path := IssueWorktreePath(target.Path, issueNumber)
 	pushRemote := target.EffectivePushRemote()
@@ -174,7 +202,12 @@ func CleanupIssueArtifactsForBranches(ctx context.Context, runner environment.Ru
 	if err := Prune(ctx, runner, repoPath); err != nil {
 		return err
 	}
+	return deleteIssueBranches(ctx, runner, repoPath, branches)
+}
 
+// deleteIssueBranches deletes the local issue branches that are not attached
+// to any worktree.
+func deleteIssueBranches(ctx context.Context, runner environment.Runner, repoPath string, branches []string) error {
 	seen := map[string]struct{}{}
 	for _, branch := range branches {
 		branch = strings.TrimSpace(branch)
@@ -226,6 +259,18 @@ func RecreateBranchWorktree(ctx context.Context, runner environment.Runner, repo
 		return err
 	}
 
+	if err := prepareExistingBranch(ctx, runner, repoPath, branch); err != nil {
+		return err
+	}
+
+	_, err := runner.Run(ctx, repoPath, "git", "worktree", "add", worktreePath, branch)
+	return err
+}
+
+// prepareExistingBranch refreshes branch from origin when it exists there,
+// requires it locally otherwise, and refuses a branch that another worktree
+// already has checked out.
+func prepareExistingBranch(ctx context.Context, runner environment.Runner, repoPath string, branch string) error {
 	remoteExists, err := remoteBranchExistsWithError(ctx, runner, repoPath, "origin", branch)
 	if err != nil {
 		return err
@@ -251,9 +296,7 @@ func RecreateBranchWorktree(ctx context.Context, runner environment.Runner, repo
 	if attached {
 		return fmt.Errorf("branch %q is already attached to another worktree", branch)
 	}
-
-	_, err = runner.Run(ctx, repoPath, "git", "worktree", "add", worktreePath, branch)
-	return err
+	return nil
 }
 
 func branchExists(ctx context.Context, runner environment.Runner, repoPath string, branch string) bool {

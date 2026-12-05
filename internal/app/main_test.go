@@ -25,6 +25,10 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv("VIGILANTE_HOME", filepath.Join(root, ".vigilante")); err != nil {
 		panic(err)
 	}
+	// Never lease slots from a Treehouse installed on the developer's machine.
+	if err := os.Setenv("VIGILANTE_WORKTREE_BACKEND", "git"); err != nil {
+		panic(err)
+	}
 	code := m.Run()
 	_ = os.RemoveAll(root)
 	os.Exit(code)

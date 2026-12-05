@@ -307,23 +307,56 @@ type CachedIssueDetails struct {
 	Details   backend.WorkItemDetails `json:"details"`
 }
 
+// WorktreeLease identifies the exact pooled worktree allocation a session owns,
+// so Vigilante can resume in it and later release exactly that allocation.
+// Ownership is never inferred from the worktree path or from whichever
+// executable happens to be installed.
+type WorktreeLease struct {
+	// Backend names the manager that issued the lease, e.g. "treehouse".
+	Backend string `json:"backend"`
+	// ID is the lease identity returned at acquisition. Release is guarded by
+	// it so a slot that was reused by someone else is never touched.
+	ID string `json:"id"`
+	// Holder is the label Vigilante recorded as the lease holder. It is unique
+	// per acquisition and lets an ambiguous acquisition be reconciled.
+	Holder string `json:"holder,omitempty"`
+	// LeasedAt is the acquisition time reported by the manager.
+	LeasedAt string `json:"leased_at,omitempty"`
+	// ReleasedAt is set once the lease has been returned to the pool, or once
+	// Vigilante observed that the lease is no longer held. After that the
+	// session no longer owns the path and must not modify it.
+	ReleasedAt string `json:"released_at,omitempty"`
+	// ReleaseNote explains how the lease ended when it was not a plain return.
+	ReleaseNote string `json:"release_note,omitempty"`
+}
+
+// Active reports whether the lease is still held by the session.
+func (l *WorktreeLease) Active() bool {
+	return l != nil && strings.TrimSpace(l.ID) != "" && strings.TrimSpace(l.ReleasedAt) == ""
+}
+
 type Session struct {
-	RepoPath                       string              `json:"repo_path"`
-	Repo                           string              `json:"repo"`
-	Provider                       string              `json:"provider,omitempty"`
-	Model                          string              `json:"model,omitempty"`
-	AgentProfile                   string              `json:"agent_profile,omitempty"`
-	AgentProfileAuto               bool                `json:"agent_profile_auto,omitempty"`
-	IssueBackend                   string              `json:"issue_backend,omitempty"`
-	GitBackend                     string              `json:"git_backend,omitempty"`
-	PRBackend                      string              `json:"pr_backend,omitempty"`
-	IssueNumber                    int                 `json:"issue_number"`
-	IssueTitle                     string              `json:"issue_title,omitempty"`
-	IssueBody                      string              `json:"issue_body,omitempty"`
-	IssueURL                       string              `json:"issue_url,omitempty"`
-	BaseBranch                     string              `json:"base_branch,omitempty"`
-	Branch                         string              `json:"branch"`
-	WorktreePath                   string              `json:"worktree_path"`
+	RepoPath         string `json:"repo_path"`
+	Repo             string `json:"repo"`
+	Provider         string `json:"provider,omitempty"`
+	Model            string `json:"model,omitempty"`
+	AgentProfile     string `json:"agent_profile,omitempty"`
+	AgentProfileAuto bool   `json:"agent_profile_auto,omitempty"`
+	IssueBackend     string `json:"issue_backend,omitempty"`
+	GitBackend       string `json:"git_backend,omitempty"`
+	PRBackend        string `json:"pr_backend,omitempty"`
+	IssueNumber      int    `json:"issue_number"`
+	IssueTitle       string `json:"issue_title,omitempty"`
+	IssueBody        string `json:"issue_body,omitempty"`
+	IssueURL         string `json:"issue_url,omitempty"`
+	BaseBranch       string `json:"base_branch,omitempty"`
+	Branch           string `json:"branch"`
+	WorktreePath     string `json:"worktree_path"`
+	// WorktreeLease records ownership of a pooled worktree that an external
+	// manager such as Treehouse allocated for this session. It is nil for
+	// sessions whose worktree Vigilante created directly with git, including
+	// every session recorded before pooled worktrees existed.
+	WorktreeLease                  *WorktreeLease      `json:"worktree_lease,omitempty"`
 	ForkMode                       bool                `json:"fork_mode,omitempty"`
 	ForkOwner                      string              `json:"fork_owner,omitempty"`
 	PushRemote                     string              `json:"push_remote,omitempty"`

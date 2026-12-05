@@ -1199,6 +1199,44 @@ Suggested naming:
 
 The daemon must track which worktrees are active so duplicate launches do not happen.
 
+### Treehouse pooled worktrees
+
+When a compatible [Treehouse](https://github.com/kunchenguid/treehouse) executable is on the daemon's `PATH`, Vigilante leases a reusable pool slot for each new issue instead of creating `<repo>/.worktrees/vigilante/issue-<number>`. Pooled slots keep dependencies and build caches between sessions. Without Treehouse, Vigilante uses the git backend as before.
+
+**Selection.** `VIGILANTE_WORKTREE_BACKEND` controls the backend:
+
+- `auto` (default): use Treehouse when it is compatible, otherwise use git. The daemon log records the reason on the `issue worktree allocated` line, for example `treehouse executable not found on PATH; using git worktrees`.
+- `git`: always use git worktrees.
+- `treehouse`: require a compatible Treehouse. Issue dispatch fails with the reason when it is unavailable.
+
+The daemon runs under launchd or systemd with that service's `PATH`. If Treehouse lives in a user directory such as `~/.local/bin`, make sure the service environment can find it.
+
+**Compatibility contract.** Vigilante checks capabilities, not version strings. `treehouse get --help` must list `--lease`, `--json`, `--lease-holder`, and `--no-fetch`. `treehouse return --help` must list `--if-lease-id` and `--force`. `treehouse status --help` must list `--json`. Treehouse v3.1.8 is the reference release. Older builds that lack any of these flags fall back to git with an `unsupported` reason.
+
+**Acquisition.** Vigilante first prepares the issue branch: it reuses the remote issue branch from the push remote (forks included), then an existing local issue branch, and otherwise creates a fresh branch from the refreshed configured base. Next it runs `treehouse get --lease --json --no-fetch --lease-holder vigilante:<owner/repo>#<issue>:<nonce>` in the primary checkout and checks the branch out inside the leased slot, which starts in detached HEAD. The primary checkout and unrelated slots are not touched. The session records the slot path and a `worktree_lease` object (backend, lease id, holder, leased-at). Every later consumer uses that recorded path: agents, logs, services, recovery, and sandbox mounts. Two edge cases:
+
+- If `treehouse get` fails, is cancelled, or prints unusable output, Vigilante never falls back to git. It looks up slots leased under the attempt's unique holder label with `treehouse status --json`, returns them, and reports what it did.
+- If the session state cannot be saved after a lease succeeds, the slot is returned so it is not left untracked.
+
+**Retention and resume.** A lease stays held while Vigilante may still resume the session, including after the agent exits and across daemon restarts. Resume, retry, and iteration reuse the recorded slot. Sessions recorded before this change have no `worktree_lease` and keep the git backend even when Treehouse is installed later.
+
+**Release.** At the usual cleanup points (merged or closed PR, `vigilante cleanup`, redispatch, inactivity cleanup), Vigilante runs `treehouse return <path> --if-lease-id <id>` and then deletes issue branches that no worktree still uses. It never runs `git worktree remove` or deletes a pool slot. Release behaves as follows:
+
+- **Uncommitted changes:** Treehouse refuses the return. Vigilante keeps the lease and the work, and reports the cleanup error.
+- **Treehouse missing:** if the executable is gone when cleanup runs, the lease is kept and the error says how to finish the release.
+- **Lease mismatch:** the slot was already returned or reused by someone else. Vigilante marks its lease released and leaves the slot alone.
+- **Slot deleted:** a slot that no longer exists on disk is treated as already released.
+
+Before a new allocation for the same issue, the previous session's lease is returned first, so one issue never holds two slots. Automatic recovery after inactivity returns the old slot and leases a fresh one from the PR branch.
+
+**Recovery diagnostics.** `vigilante list --running` shows the lease for running sessions. When automatic cleanup gives up, the issue comment includes the guarded `treehouse return` command to run after you inspect the slot.
+
+**Smoke test** (needs a real Treehouse; normal CI uses a fake executable). `VIGILANTE_TREEHOUSE_INTEGRATION=1 go test ./internal/worktree -run TestRealTreehouseLifecycle` automates the lease, return, and reuse checks in a temporary `TREEHOUSE_ROOT`. To check the full flow by hand:
+
+1. Set `VIGILANTE_WORKTREE_BACKEND=treehouse` and dispatch an issue. Confirm that `vigilante list --running` shows a lease and `treehouse status` shows the slot leased with a `vigilante:` holder.
+2. Add an ignored cache file in the slot, let the session finish, then run `vigilante cleanup --repo <owner/name> --issue <n>`. Confirm that `treehouse status` reports the slot `available`.
+3. Dispatch another issue. Confirm that it reuses the slot under a new lease, that the ignored cache file is still there, and that the primary checkout's branch is unchanged.
+
 ## Daemon and Service Installation
 
 Initial supported operating systems:

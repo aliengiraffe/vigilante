@@ -24,7 +24,7 @@ Coding agents need broad tool access to be useful. That also means they can read
 
 Vigilante reduces that risk by making the orchestrator responsible for enforcement:
 
-- one isolated git worktree per issue
+- one isolated git worktree per issue, leased from a reusable [Treehouse](https://github.com/kunchenguid/treehouse) pool when a compatible `treehouse` is installed (see [DOCS.md](DOCS.md#treehouse-pooled-worktrees))
 - issue-driven execution with progress reported back to GitHub
 - repository-aware implementation skills selected from local context
 - local session tracking for cleanup, resume, redispatch, and recovery

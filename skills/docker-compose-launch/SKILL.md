@@ -22,9 +22,14 @@ If `required` is `false`, return `status: not_needed` and do nothing else.
 ## Execution Rules
 - Prefer repository-owned `docker-compose.yml`, `docker-compose.yaml`, `compose.yml`, or `compose.yaml` files before generating new files.
 - Prefer repository scripts or task-runner commands that already wrap Compose when they are documented and usable.
-- Namespace any generated project name, file, network, volume, or container identifiers to the assigned worktree.
+- Namespace any generated project name, file, network, volume, or container identifiers to the assigned worktree session (repository and issue), not only the worktree directory name.
 - Wait for service readiness before reporting success.
 - Surface the exact startup and teardown commands that were used.
+
+## Pooled Worktrees
+- The assigned worktree may be a reusable Treehouse pool slot outside the repository, and several slots of one repository can share the same directory leaf name. Namespace project names, containers, networks, volumes, ports, and temporary files by repository and issue number (or a hash of the full worktree path), never by the directory leaf alone.
+- Dependencies or caches retained in a pooled slot do not establish that services are running or healthy. Check readiness and start services as usual; never skip setup or validation because a slot looks warm.
+- Tear down only the services this session started, using its own namespace. Never stop or remove containers, volumes, or networks that belong to another session or to a later occupant of the same slot, and never return, destroy, or recreate the slot itself; Vigilante owns its lifecycle.
 
 ## Structured Result
 Return a concise structured summary using these fields:
