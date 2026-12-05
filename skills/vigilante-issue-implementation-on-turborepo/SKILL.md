@@ -21,6 +21,11 @@ Implement one GitHub issue from Vigilante dispatch through validated code change
 - If multiple workspaces are plausible, start with the narrowest one that can fully implement and validate the issue.
 - Only expand to additional workspaces when shared packages, integration flows, or cross-app contracts make that necessary.
 
+## Worktree Lifecycle
+- Use the supplied worktree path exactly as given, whatever its layout. It may be `<repo>/.worktrees/vigilante/issue-<n>` or a reusable Treehouse pool slot outside the repository; never derive or assume the path.
+- Vigilante owns worktree acquisition and release. Do not independently acquire, return, destroy, move, or recreate the assigned worktree: do not run `treehouse get`, `treehouse return`, `treehouse destroy`, `git worktree add`, or `git worktree remove` for it, and do not delete the directory.
+- A pooled slot may retain dependencies and build caches from earlier occupants. Treat them only as a speed-up: they do not mean services are running or that setup and validation may be skipped.
+
 ## Workflow
 1. Inspect issue and repository constraints
 - Read the issue details supplied by Vigilante and confirm the issue scope before coding.

@@ -1350,7 +1350,7 @@ func (a *App) StartOneOffSessionWithProfile(ctx context.Context, rawPath string,
 		return fmt.Errorf("a session is already running for %s#%d", info.Repo, issueNumber)
 	}
 
-	wt, err := worktree.CreateIssueWorktree(ctx, a.env.Runner, target, ghIssue.Number, ghIssue.Title)
+	wt, err := a.createIssueWorktree(ctx, target, ghIssue.Number, ghIssue.Title, existing, found)
 	if err != nil {
 		return err
 	}
@@ -1371,6 +1371,7 @@ func (a *App) StartOneOffSessionWithProfile(ctx context.Context, rawPath string,
 		BaseBranch:         target.Branch,
 		Branch:             wt.Branch,
 		WorktreePath:       wt.Path,
+		WorktreeLease:      wt.Lease,
 		ForkMode:           target.ForkMode,
 		ForkOwner:          target.ForkOwner,
 		UpstreamRepo:       target.UpstreamRepo,
@@ -1387,6 +1388,7 @@ func (a *App) StartOneOffSessionWithProfile(ctx context.Context, rawPath string,
 		session.SandboxMode = true
 	}
 	if err := a.state.PutSession(session); err != nil {
+		a.releaseUnrecordedWorktree(ctx, info.Repo, target.Path, wt, err)
 		return err
 	}
 
@@ -2476,7 +2478,8 @@ func (a *App) ScanOnce(ctx context.Context) error {
 				}
 				*target = preparedTarget
 
-				wt, err := worktree.CreateIssueWorktree(issueCtx, a.env.Runner, preparedTarget, next.Number, next.Title)
+				previousSession, hasPrevious := findSession(sessions, target.Repo, next.Number)
+				wt, err := a.createIssueWorktree(issueCtx, preparedTarget, next.Number, next.Title, previousSession, hasPrevious)
 				if err != nil {
 					session := blockedIssueSessionForDispatchFailure(*target, next, selectedProvider, err, a.clock())
 					previous, _ := findSession(sessions, target.Repo, next.Number)
@@ -2499,13 +2502,14 @@ func (a *App) ScanOnce(ctx context.Context) error {
 				if strings.TrimSpace(wt.ReusedRemoteBranch) != "" {
 					diffSummary, err = summarizeIssueBranchDiff(issueCtx, a.env.Runner, target.Path, target.Branch, wt.Branch)
 					if err != nil {
-						if cleanupErr := worktree.CleanupIssueArtifacts(issueCtx, a.env.Runner, target.Path, wt.Path, wt.Branch); cleanupErr != nil {
+						if cleanupErr := worktree.CleanupAllocationArtifacts(issueCtx, a.env.Runner, target.Path, wt.Path, wt.Lease, []string{wt.Branch}); cleanupErr != nil {
 							a.logger.Error("reused remote issue branch cleanup failed", "repo", target.Repo, "issue", next.Number, "branch", wt.Branch, "worktree", wt.Path, "err", cleanupErr)
 						}
 						session := blockedIssueSessionForDispatchFailure(*target, next, selectedProvider, fmt.Errorf("analyze reused remote issue branch %q against %q: %w", wt.Branch, target.Branch, err), a.clock())
 						session.Branch = wt.Branch
 						session.BaseBranch = target.Branch
 						session.WorktreePath = wt.Path
+						session.WorktreeLease = wt.Lease
 						session.ReusedRemoteBranch = wt.ReusedRemoteBranch
 						a.logger.Info("scan repo dispatch blocked", "repo", target.Repo, "issue", next.Number, "branch", wt.Branch, "err", err)
 						sessions = upsertSession(sessions, session)
@@ -2535,6 +2539,7 @@ func (a *App) ScanOnce(ctx context.Context) error {
 					BaseBranch:         target.Branch,
 					Branch:             wt.Branch,
 					WorktreePath:       wt.Path,
+					WorktreeLease:      wt.Lease,
 					ForkMode:           target.ForkMode,
 					ForkOwner:          target.ForkOwner,
 					UpstreamRepo:       target.UpstreamRepo,
@@ -2555,6 +2560,7 @@ func (a *App) ScanOnce(ctx context.Context) error {
 				sessions = upsertSession(sessions, session)
 				committed, commitErr := a.commitSessions(snap, sessions, "dispatch")
 				if commitErr != nil {
+					a.releaseUnrecordedWorktree(ctx, target.Repo, target.Path, wt, commitErr)
 					return commitErr
 				}
 				sessions = committed
@@ -2690,7 +2696,7 @@ func (a *App) recoverStalledSessions(ctx context.Context, sessions []state.Sessi
 			continue
 		}
 
-		if err := worktree.CleanupIssueArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.Branch); err != nil {
+		if err := worktree.CleanupAllocationArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.WorktreeLease, []string{session.Branch}); err != nil {
 			session.LastError = fmt.Sprintf("stalled session detected (%s) but cleanup failed: %v", reason, err)
 			session.UpdatedAt = a.clock().Format(time.RFC3339)
 			session.CleanupError = err.Error()
@@ -2996,7 +3002,7 @@ func (a *App) cleanupSessionArtifacts(ctx context.Context, session *state.Sessio
 	ctx = withSessionAccessLogContext(ctx, "maintenance", *session)
 	now := a.clock().Format(time.RFC3339)
 	session.LastCleanupSource = source
-	if err := worktree.CleanupIssueArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.Branch); err != nil {
+	if err := worktree.CleanupAllocationArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.WorktreeLease, []string{session.Branch}); err != nil {
 		session.CleanupError = err.Error()
 		session.UpdatedAt = now
 		return err
@@ -3031,7 +3037,7 @@ func (a *App) stopAutomaticCleanupAfterLimit(ctx context.Context, session *state
 		Items: []string{
 			fmt.Sprintf("Automatic cleanup for issue #%d on branch `%s` failed after %d attempts. Worktree: `%s`.", session.IssueNumber, session.Branch, session.CleanupAttempts, session.WorktreePath),
 			fmt.Sprintf("Git error:\n```text\n%s\n```", cleanupErr),
-			fmt.Sprintf("Repair the repository manually, then retry with `vigilante cleanup --repo %s --issue %d`:\n```bash\ncd %q\ngit worktree remove --force %q # or: rm -rf %q\ngit worktree prune\ngit branch -D %q\n```", session.Repo, session.IssueNumber, session.RepoPath, session.WorktreePath, session.WorktreePath, session.Branch),
+			manualCleanupInstructions(*session),
 		},
 		Tagline: "Automatic retries stopped; the evidence remains.",
 	})
@@ -3661,7 +3667,7 @@ func (a *App) stopMonitoringUnavailableIssueSession(ctx context.Context, session
 		if session.Status != state.SessionStatusClosed {
 			a.closeIssueSession(ctx, session, nil, nil)
 		}
-	} else if err := worktree.CleanupIssueArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.Branch); err != nil {
+	} else if err := worktree.CleanupAllocationArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.WorktreeLease, []string{session.Branch}); err != nil {
 		session.CleanupError = err.Error()
 		a.logger.Error("issue unavailable cleanup failed", "repo", session.Repo, "issue", session.IssueNumber, "branch", session.Branch, "source", source, "err", err)
 	} else {
@@ -3838,6 +3844,9 @@ func (a *App) listRunningSessions() error {
 		fmt.Fprintf(a.stdout, "%s issue #%d  running\n", session.Repo, session.IssueNumber)
 		fmt.Fprintf(a.stdout, "  branch: %s\n", session.Branch)
 		fmt.Fprintf(a.stdout, "  worktree: %s\n", session.WorktreePath)
+		if lease := session.WorktreeLease; lease != nil {
+			fmt.Fprintf(a.stdout, "  worktree lease: %s %s (holder %s)\n", lease.Backend, lease.ID, lease.Holder)
+		}
 		if session.StartedAt != "" {
 			fmt.Fprintf(a.stdout, "  started at: %s\n", session.StartedAt)
 		}
@@ -4096,7 +4105,7 @@ func (a *App) recreateSessionInline(ctx context.Context, session *state.Session,
 	if session.Branch != "" && !containsString(branches, session.Branch) {
 		branches = append(branches, session.Branch)
 	}
-	if err := worktree.CleanupIssueArtifactsForBranches(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, branches); err != nil {
+	if err := worktree.CleanupAllocationArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.WorktreeLease, branches); err != nil {
 		cleanupErrors = append(cleanupErrors, fmt.Sprintf("local cleanup: %s", err))
 	}
 
@@ -4308,7 +4317,7 @@ func (a *App) rerunIncompleteSessions(ctx context.Context, sessions []state.Sess
 		if !issuerunner.IsRerunEligible(*session) {
 			continue
 		}
-		if strings.TrimSpace(session.WorktreePath) == "" || strings.TrimSpace(session.Branch) == "" {
+		if !worktree.OwnsWorktreePath(*session) || strings.TrimSpace(session.Branch) == "" {
 			continue
 		}
 		if pr, err := a.loadPullRequestForSession(ctx, *session); err != nil {
@@ -4539,7 +4548,8 @@ func (a *App) RedispatchSession(ctx context.Context, repoSlug string, issue int,
 		return err
 	}
 
-	wt, err := worktree.CreateIssueWorktree(ctx, a.env.Runner, target, selectedIssue.Number, selectedIssue.Title)
+	previousSession, hasPrevious := findSession(sessions, repoSlug, issue)
+	wt, err := a.createIssueWorktree(ctx, target, selectedIssue.Number, selectedIssue.Title, previousSession, hasPrevious)
 	if err != nil {
 		return err
 	}
@@ -4559,6 +4569,7 @@ func (a *App) RedispatchSession(ctx context.Context, repoSlug string, issue int,
 		BaseBranch:         target.Branch,
 		Branch:             wt.Branch,
 		WorktreePath:       wt.Path,
+		WorktreeLease:      wt.Lease,
 		ForkMode:           target.ForkMode,
 		ForkOwner:          target.ForkOwner,
 		UpstreamRepo:       target.UpstreamRepo,
@@ -4581,6 +4592,7 @@ func (a *App) RedispatchSession(ctx context.Context, repoSlug string, issue int,
 	}
 	sessions = upsertSession(sessions, session)
 	if err := a.commitSessionsStrict(snap, sessions); err != nil {
+		a.releaseUnrecordedWorktree(ctx, repoSlug, target.Path, wt, err)
 		return err
 	}
 	a.emitSessionTransition("", session, source)
@@ -4685,7 +4697,7 @@ func (a *App) RecreateSession(ctx context.Context, repoSlug string, issue int, s
 		if session.Branch != "" && !containsString(branches, session.Branch) {
 			branches = append(branches, session.Branch)
 		}
-		if err := worktree.CleanupIssueArtifactsForBranches(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, branches); err != nil {
+		if err := worktree.CleanupAllocationArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.WorktreeLease, branches); err != nil {
 			cleanupErrors = append(cleanupErrors, fmt.Sprintf("local cleanup: %s", err))
 		}
 
@@ -4789,7 +4801,7 @@ func (a *App) cleanupRunningSession(ctx context.Context, session *state.Session,
 	a.cancelRunningSession(session.Repo, session.IssueNumber)
 
 	now := a.clock().Format(time.RFC3339)
-	err := worktree.CleanupIssueArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.Branch)
+	err := worktree.CleanupAllocationArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.WorktreeLease, []string{session.Branch})
 	session.Status = state.SessionStatusFailed
 	session.ProcessID = 0
 	session.LastHeartbeatAt = ""
@@ -4819,7 +4831,7 @@ func (a *App) resetSessionForRedispatch(ctx context.Context, session *state.Sess
 	if session.Branch != "" && !containsString(branches, session.Branch) {
 		branches = append(branches, session.Branch)
 	}
-	if err := worktree.CleanupIssueArtifactsForBranches(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, branches); err != nil {
+	if err := worktree.CleanupAllocationArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.WorktreeLease, branches); err != nil {
 		session.LastCleanupSource = source
 		session.CleanupError = err.Error()
 		session.LastError = fmt.Sprintf("redispatch requested via %s; artifact cleanup failed: %s", source, err)
@@ -5264,7 +5276,7 @@ func (a *App) cleanupBlockedSessionForInactivity(ctx context.Context, session *s
 	session.LastCleanupSource = "blocked_inactivity_timeout"
 	previousStatus := session.Status
 	previousStage := strings.TrimSpace(session.BlockedStage)
-	if err := worktree.CleanupIssueArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.Branch); err != nil {
+	if err := worktree.CleanupAllocationArtifacts(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.WorktreeLease, []string{session.Branch}); err != nil {
 		session.CleanupError = err.Error()
 		session.LastError = fmt.Sprintf("blocked session exceeded inactivity timeout (%s) but cleanup failed: %s", timeout, err)
 		session.UpdatedAt = now
@@ -5366,7 +5378,7 @@ func (a *App) autoRecoverBlockedMaintenanceSession(ctx context.Context, session 
 		return err
 	}
 
-	if err := worktree.RecreateBranchWorktree(ctx, a.env.Runner, session.RepoPath, session.WorktreePath, session.Branch); err != nil {
+	if err := worktree.RecreateSessionWorktree(ctx, a.env.Runner, session); err != nil {
 		blocked := classifyBlockedReason(previousStage, previousOperation, err)
 		markSessionBlocked(session, fallbackText(previousStage, "pr_maintenance"), blocked, a.clock())
 		session.LastError = fmt.Sprintf("automatic recovery failed: %s", err)
@@ -5919,6 +5931,20 @@ func resolveIssueProvider(target state.WatchTarget, issue ghcli.Issue) (string, 
 }
 
 func blockedIssueSessionForDispatchFailure(target state.WatchTarget, issue ghcli.Issue, selectedProvider string, err error, now time.Time) state.Session {
+	session := newBlockedIssueSessionForDispatchFailure(target, issue, selectedProvider, err, now)
+	// A failure that left a pooled worktree leased must keep its ownership on
+	// record so cleanup can release exactly that allocation later.
+	if held, ok := worktree.HeldAllocation(err); ok {
+		session.WorktreePath = held.Path
+		session.WorktreeLease = held.Lease
+		if strings.TrimSpace(held.Branch) != "" {
+			session.Branch = held.Branch
+		}
+	}
+	return session
+}
+
+func newBlockedIssueSessionForDispatchFailure(target state.WatchTarget, issue ghcli.Issue, selectedProvider string, err error, now time.Time) state.Session {
 	session := state.Session{
 		RepoPath:     target.Path,
 		Repo:         target.Repo,
@@ -6107,6 +6133,9 @@ func (a *App) processGitHubIterationRequestsForTarget(ctx context.Context, targe
 		sessions = upsertSession(sessions, updated)
 		committed, commitErr := a.commitSessions(snap, sessions, "iteration")
 		if commitErr != nil {
+			if updated.WorktreeLease != nil && (previous.WorktreeLease == nil || previous.WorktreeLease.ID != updated.WorktreeLease.ID) {
+				a.releaseUnrecordedWorktree(ctx, updated.Repo, updated.RepoPath, worktree.Worktree{Path: updated.WorktreePath, Lease: updated.WorktreeLease}, commitErr)
+			}
 			return sessions, started, commitErr
 		}
 		sessions = committed
@@ -6204,7 +6233,7 @@ func (a *App) dispatchIssueSession(ctx context.Context, target state.WatchTarget
 	// the fresh-creation path, which will surface the real unsafe-reuse error
 	// instead of a generic "remove stale worktree" failure.
 	if triggeringComment != nil {
-		expectedPath := worktree.IssueWorktreePath(target.Path, issue.Number)
+		expectedPath := iterationWorktreePath(target, issue.Number, previous)
 		if info, statErr := os.Stat(expectedPath); statErr == nil && info.IsDir() {
 			reused, reuseErr := reuseExistingIterationSession(target, issue, selectedProvider, previous, issueBody, iterationContext, triggeringComment, a.clock())
 			if reuseErr == nil {
@@ -6215,7 +6244,7 @@ func (a *App) dispatchIssueSession(ctx context.Context, target state.WatchTarget
 		}
 	}
 
-	wt, err := worktree.CreateIssueWorktree(ctx, a.env.Runner, target, issue.Number, issue.Title)
+	wt, err := a.createIssueWorktree(ctx, target, issue.Number, issue.Title, previous, strings.TrimSpace(previous.Repo) != "")
 	if err != nil {
 		if triggeringComment != nil && strings.Contains(strings.ToLower(err.Error()), "worktree already exists") {
 			reused, reuseErr := reuseExistingIterationSession(target, issue, selectedProvider, previous, issueBody, iterationContext, triggeringComment, a.clock())
@@ -6233,11 +6262,14 @@ func (a *App) dispatchIssueSession(ctx context.Context, target state.WatchTarget
 	if strings.TrimSpace(wt.ReusedRemoteBranch) != "" {
 		diffSummary, err = summarizeIssueBranchDiff(ctx, a.env.Runner, target.Path, target.Branch, wt.Branch)
 		if err != nil {
-			_ = worktree.CleanupIssueArtifacts(ctx, a.env.Runner, target.Path, wt.Path, wt.Branch)
+			if cleanupErr := worktree.CleanupAllocationArtifacts(ctx, a.env.Runner, target.Path, wt.Path, wt.Lease, []string{wt.Branch}); cleanupErr != nil {
+				a.logger.Error("reused remote issue branch cleanup failed", "repo", target.Repo, "issue", issue.Number, "branch", wt.Branch, "worktree", wt.Path, "err", cleanupErr)
+			}
 			blocked := blockedIssueSessionForDispatchFailure(target, issue, selectedProvider, fmt.Errorf("analyze reused remote issue branch %q against %q: %w", wt.Branch, target.Branch, err), a.clock())
 			blocked.Branch = wt.Branch
 			blocked.BaseBranch = target.Branch
 			blocked.WorktreePath = wt.Path
+			blocked.WorktreeLease = wt.Lease
 			blocked.ReusedRemoteBranch = wt.ReusedRemoteBranch
 			return blocked, err
 		}
@@ -6258,6 +6290,7 @@ func (a *App) dispatchIssueSession(ctx context.Context, target state.WatchTarget
 	issuerunner.ResetIncompleteRerunTracking(&session)
 	session.Branch = wt.Branch
 	session.WorktreePath = wt.Path
+	session.WorktreeLease = wt.Lease
 	session.ForkMode = target.ForkMode
 	session.ForkOwner = target.ForkOwner
 	session.UpstreamRepo = target.UpstreamRepo
@@ -6298,7 +6331,7 @@ func (a *App) isSandboxEnabled() bool {
 }
 
 func reuseExistingIterationSession(target state.WatchTarget, issue ghcli.Issue, selectedProvider string, previous state.Session, issueBody string, iterationContext string, triggeringComment *ghcli.IssueComment, now time.Time) (state.Session, error) {
-	expectedPath := worktree.IssueWorktreePath(target.Path, issue.Number)
+	expectedPath := iterationWorktreePath(target, issue.Number, previous)
 	if strings.TrimSpace(previous.WorktreePath) != expectedPath {
 		return state.Session{}, fmt.Errorf("iteration reuse refused for issue #%d: existing worktree state points to %q instead of %q", issue.Number, strings.TrimSpace(previous.WorktreePath), expectedPath)
 	}
@@ -8496,4 +8529,63 @@ func (a *App) shutdownSandbox(ctx context.Context) {
 	if err := a.sandboxManager.StopProxy(ctx); err != nil {
 		a.logger.Warn("sandbox proxy shutdown failed", "err", err)
 	}
+}
+
+// createIssueWorktree allocates the issue worktree through the selected
+// backend. A previous session that still holds a pooled lease returns it first
+// (refusing to discard uncommitted work) so one issue never holds two slots.
+func (a *App) createIssueWorktree(ctx context.Context, target state.WatchTarget, issueNumber int, issueTitle string, previous state.Session, hasPrevious bool) (worktree.Worktree, error) {
+	if hasPrevious && previous.WorktreeLease.Active() {
+		lease := *previous.WorktreeLease
+		if err := worktree.ReleaseLease(ctx, a.env.Runner, target.Path, previous.WorktreePath, &lease, false); err != nil {
+			held := worktree.Worktree{Path: previous.WorktreePath, Branch: previous.Branch, Backend: lease.Backend, Lease: &lease}
+			return worktree.Worktree{}, &worktree.HeldAllocationError{Worktree: held, Err: fmt.Errorf("issue #%d still holds a worktree from its previous session: %w", issueNumber, err)}
+		}
+		a.logger.Info("previous pooled worktree returned before new allocation", "repo", target.Repo, "issue", issueNumber, "worktree", previous.WorktreePath, "lease", lease.ID, "note", lease.ReleaseNote)
+	}
+	wt, err := worktree.CreateIssueWorktree(ctx, a.env.Runner, target, issueNumber, issueTitle)
+	if err != nil {
+		a.logger.Warn("issue worktree allocation failed", "repo", target.Repo, "issue", issueNumber, "backend", wt.Backend, "err", err)
+		return wt, err
+	}
+	leaseID := ""
+	if wt.Lease != nil {
+		leaseID = wt.Lease.ID
+	}
+	a.logger.Info("issue worktree allocated", "repo", target.Repo, "issue", issueNumber, "backend", wt.Backend, "reason", wt.BackendReason, "path", wt.Path, "branch", wt.Branch, "lease", leaseID)
+	return wt, nil
+}
+
+// releaseUnrecordedWorktree returns a pooled worktree whose ownership could
+// not be persisted, so a state-write failure does not leak an untracked slot.
+func (a *App) releaseUnrecordedWorktree(ctx context.Context, repo string, repoPath string, wt worktree.Worktree, cause error) {
+	if wt.Lease == nil {
+		return
+	}
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	if err := worktree.ReleaseLease(releaseCtx, a.env.Runner, repoPath, wt.Path, wt.Lease, false); err != nil {
+		a.logger.Error("pooled worktree left leased after session state could not be saved", "repo", repo, "worktree", wt.Path, "lease", wt.Lease.ID, "holder", wt.Lease.Holder, "cause", cause, "err", err)
+		return
+	}
+	a.logger.Warn("pooled worktree returned after session state could not be saved", "repo", repo, "worktree", wt.Path, "lease", wt.Lease.ID, "cause", cause)
+}
+
+// iterationWorktreePath is the worktree an iteration may reuse: the previous
+// session's still-leased pool slot, or the git backend's deterministic path.
+func iterationWorktreePath(target state.WatchTarget, issueNumber int, previous state.Session) string {
+	if previous.WorktreeLease.Active() {
+		return strings.TrimSpace(previous.WorktreePath)
+	}
+	return worktree.IssueWorktreePath(target.Path, issueNumber)
+}
+
+// manualCleanupInstructions tells an operator how to repair a worktree that
+// automatic cleanup could not remove. Pooled worktrees must be returned
+// through their manager, guarded by the recorded lease, never deleted.
+func manualCleanupInstructions(session state.Session) string {
+	if lease := session.WorktreeLease; lease != nil {
+		return fmt.Sprintf("The worktree is Treehouse pool slot `%s` (lease `%s`, holder `%s`). Inspect it, commit or discard any changes you want to keep, then return it and retry with `vigilante cleanup --repo %s --issue %d`:\n```bash\ntreehouse return %q --if-lease-id %s\ncd %q\ngit branch -D %q\n```\nDo not delete the slot directory by hand; other sessions reuse it.", session.WorktreePath, lease.ID, lease.Holder, session.Repo, session.IssueNumber, session.WorktreePath, lease.ID, session.RepoPath, session.Branch)
+	}
+	return fmt.Sprintf("Repair the repository manually, then retry with `vigilante cleanup --repo %s --issue %d`:\n```bash\ncd %q\ngit worktree remove --force %q # or: rm -rf %q\ngit worktree prune\ngit branch -D %q\n```", session.Repo, session.IssueNumber, session.RepoPath, session.WorktreePath, session.WorktreePath, session.Branch)
 }

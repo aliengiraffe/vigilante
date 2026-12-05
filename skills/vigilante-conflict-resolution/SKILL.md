@@ -8,6 +8,11 @@ description: Resolve rebase and merge conflicts for an already-open Vigilante pu
 ## Overview
 Use this skill after Vigilante has already opened a pull request and a follow-up rebase onto `origin/main` hits conflicts. Work only inside the assigned worktree, resolve the conflicts with the smallest safe change, rerun validation, push the updated branch, and keep the linked GitHub issue informed.
 
+## Worktree Lifecycle
+- Use the supplied worktree path exactly as given, whatever its layout. It may be `<repo>/.worktrees/vigilante/issue-<n>` or a reusable Treehouse pool slot outside the repository; never derive or assume the path.
+- Vigilante owns worktree acquisition and release. Do not independently acquire, return, destroy, move, or recreate the assigned worktree: do not run `treehouse get`, `treehouse return`, `treehouse destroy`, `git worktree add`, or `git worktree remove` for it, and do not delete the directory.
+- A pooled slot may retain dependencies and build caches from earlier occupants. Treat them only as a speed-up: they do not mean services are running or that setup and validation may be skipped.
+
 ## Workflow
 1. Inspect the current rebase state in the assigned worktree and start the rebase onto the provided base branch if it has not already begun.
 2. Read repository instructions that affect the touched files before editing.

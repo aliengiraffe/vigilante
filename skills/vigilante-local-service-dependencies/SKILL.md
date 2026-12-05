@@ -38,6 +38,11 @@ Require or infer these inputs before acting:
 - Docker Compose is an allowed fallback, not the defining abstraction.
 - Namespace fallback artifacts, service names, ports, and temporary files to the worktree or issue session when possible.
 
+## Pooled Worktrees
+- The assigned worktree may be a reusable Treehouse pool slot outside the repository, and several slots of one repository can share the same directory leaf name. Namespace project names, containers, networks, volumes, ports, and temporary files by repository and issue number (or a hash of the full worktree path), never by the directory leaf alone.
+- Dependencies or caches retained in a pooled slot do not establish that services are running or healthy. Check readiness and start services as usual; never skip setup or validation because a slot looks warm.
+- Tear down only the services this session started, using its own namespace. Never stop or remove containers, volumes, or networks that belong to another session or to a later occupant of the same slot, and never return, destroy, or recreate the slot itself; Vigilante owns its lifecycle.
+
 ## Execution Rules
 - Work only inside the assigned worktree unless an existing repo-owned command clearly operates from the repository root.
 - Reuse repository environment files, scripts, and task runners when available.
