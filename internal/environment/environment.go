@@ -10,6 +10,7 @@ package environment
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -98,6 +99,11 @@ type LoggingRunner struct {
 
 func (ExecRunner) Run(ctx context.Context, dir string, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	if cleanup, _ := ctx.Value(processGroupCleanupKey{}).(bool); cleanup {
+		cleanup := configureProcessGroupCleanup(cmd)
+		defer cleanup()
+		cmd.WaitDelay = time.Second
+	}
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -111,7 +117,7 @@ func (ExecRunner) Run(ctx context.Context, dir string, name string, args ...stri
 		output += stderr.String()
 	}
 	if err != nil {
-		return output, fmt.Errorf("%s %v: %w", name, args, err)
+		return output, fmt.Errorf("%s %v: %w", name, args, errors.Join(err, context.Cause(ctx)))
 	}
 	return output, nil
 }
@@ -214,7 +220,7 @@ func (r LoggingRunner) Run(ctx context.Context, dir string, name string, args ..
 	}
 	if r.Logger != nil {
 		if err != nil {
-			r.Logger.Error("command failed", "cmd", commandString(name, args...), "err", err, "output", trimForLog(output))
+			r.Logger.Error("command failed", "dir", dir, "cmd", commandString(name, args...), "err", err, "output", trimForLog(output))
 		} else {
 			if r.LogSuccessOutput {
 				r.Logger.Info("command ok", "cmd", commandString(name, args...), "output", trimForLog(output))

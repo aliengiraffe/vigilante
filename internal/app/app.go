@@ -2373,7 +2373,10 @@ func (a *App) ScanOnce(ctx context.Context) error {
 			if target.EffectiveBranchMode() == state.BranchModeAuto {
 				resolvedBranch, err := repo.ResolveBranch(targetCtx, a.env.Runner, target.Path, string(target.EffectiveBranchMode()), target.Branch)
 				if err != nil {
-					return err
+					target.LastScanAt = a.clock().Format(time.RFC3339)
+					a.logger.Error("scan repo branch resolution failed", "repo", target.Repo, "path", target.Path, "err", err)
+					fmt.Fprintf(a.stdout, "repo: %s scan failed: %s\n", target.Repo, summarizeText(err.Error()))
+					continue
 				}
 				if target.Branch != resolvedBranch {
 					a.logger.Info("watch branch refreshed", "repo", target.Repo, "path", target.Path, "old", target.Branch, "new", resolvedBranch, "mode", target.EffectiveBranchMode())
