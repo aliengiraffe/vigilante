@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nicobistolfi/vigilante/internal/environment"
 )
@@ -169,7 +170,12 @@ func ResolveDefaultBranch(ctx context.Context, runner environment.Runner, repoPa
 }
 
 func remoteHEADBranch(ctx context.Context, runner environment.Runner, repoPath string) (string, error) {
-	output, err := runner.Run(ctx, repoPath, "git", "ls-remote", "--symref", "origin", "HEAD")
+	// Keep the deadline local to this network probe so fallback and scanning
+	// can continue with the caller's context.
+	probeCtx, cancel := context.WithTimeoutCause(ctx, 10*time.Second, errors.New("default branch lookup timed out"))
+	defer cancel()
+	probeCtx = environment.WithProcessGroupCleanup(probeCtx)
+	output, err := runner.Run(probeCtx, repoPath, "git", "ls-remote", "--symref", "origin", "HEAD")
 	if err != nil {
 		return "", err
 	}
