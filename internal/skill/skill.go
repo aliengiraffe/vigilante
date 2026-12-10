@@ -242,6 +242,7 @@ func BuildIssuePromptForRuntime(runtime string, target state.WatchTarget, issue 
 		fmt.Sprintf("Issue URL: %s", issue.URL),
 		fmt.Sprintf("Worktree path: %s", session.WorktreePath),
 		fmt.Sprintf("Branch: %s", session.Branch),
+		WorktreeLifecyclePromptLine(session),
 		"Use `vigilante gh issue comment` to comment on the issue when you start working, post a concise implementation plan before substantial coding, add milestone progress comments as you make progress, comment again when the PR is opened, commit with `vigilante commit`, push the branch with `vigilante git push`, open a pull request with `vigilante gh pr create`, and report any execution failure back to the issue.",
 		fmt.Sprintf("When you open the pull request, the final PR body must include `Closes #%d` even if you write a custom summary or the summary is otherwise minimal.", issue.Number),
 		fmt.Sprintf("For the coding-agent start comment, use `## 🕹️ Coding Agent Launched: %s` instead of a generic session-start title.", displayProviderNameWithModel(session.Provider, session.Model)),
@@ -693,6 +694,7 @@ func BuildConflictResolutionPromptForRuntime(runtime string, target state.WatchT
 		fmt.Sprintf("Pull Request body: %s", fallbackPromptText(pr.Body, "(pull request body unavailable)")),
 		fmt.Sprintf("Worktree path: %s", session.WorktreePath),
 		fmt.Sprintf("Branch: %s", session.Branch),
+		WorktreeLifecyclePromptLine(session),
 		fmt.Sprintf("Base branch: %s", baseRef),
 		fmt.Sprintf("GitHub mergeability: mergeable=%s mergeStateStatus=%s", fallbackPromptText(pr.Mergeable, "UNKNOWN"), fallbackPromptText(pr.MergeStateStatus, "UNKNOWN")),
 		"Conflict-resolution workflow: rebase the branch onto the latest base branch if that has not already started; if a rebase is already in progress, continue it from the current stopped commit.",
@@ -740,6 +742,7 @@ func BuildCIRemediationPromptForRuntime(runtime string, target state.WatchTarget
 		fmt.Sprintf("Pull Request URL: %s", pr.URL),
 		fmt.Sprintf("Worktree path: %s", session.WorktreePath),
 		fmt.Sprintf("Branch: %s", session.Branch),
+		WorktreeLifecyclePromptLine(session),
 		"CI remediation context: GitHub reported failing required checks for this existing PR.",
 	)
 	for _, check := range checks {
@@ -985,4 +988,14 @@ func BuildPackageRemediationPrompt(target state.WatchTarget, prNumber int, prBra
 		"Keep changes minimal and focused on dependency hardening for the existing PR.",
 	)
 	return strings.Join(lines, "\n")
+}
+
+// WorktreeLifecyclePromptLine tells the coding agent who owns the assigned
+// worktree. Vigilante acquires and releases it; the agent must only work
+// inside the supplied path, whatever its layout.
+func WorktreeLifecyclePromptLine(session state.Session) string {
+	if lease := session.WorktreeLease; lease != nil && lease.Active() {
+		return fmt.Sprintf("Worktree lifecycle: the worktree path above is a Treehouse pool slot leased by Vigilante (lease %s). Vigilante owns acquisition and release: work only in that path, and do not run `treehouse get`, `treehouse return`, `treehouse destroy`, or `git worktree remove`, and do not otherwise acquire, return, delete, move, or recreate the slot. Dependencies or build caches retained in the slot do not mean services are running or that setup and validation can be skipped.", lease.ID)
+	}
+	return "Worktree lifecycle: Vigilante created this worktree and owns its lifecycle: work only in the worktree path above, and do not remove, move, or recreate it."
 }

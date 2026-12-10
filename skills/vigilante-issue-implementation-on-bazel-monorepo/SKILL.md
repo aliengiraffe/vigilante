@@ -15,6 +15,11 @@ Implement one GitHub issue from Vigilante dispatch through validated code change
 - Log which Bazel target or package scope you selected and why.
 - Avoid blanket repo-wide Bazel validation unless it is truly required to prove the change.
 
+## Worktree Lifecycle
+- Use the supplied worktree path exactly as given, whatever its layout. It may be `<repo>/.worktrees/vigilante/issue-<n>` or a reusable Treehouse pool slot outside the repository; never derive or assume the path.
+- Vigilante owns worktree acquisition and release. Do not independently acquire, return, destroy, move, or recreate the assigned worktree: do not run `treehouse get`, `treehouse return`, `treehouse destroy`, `git worktree add`, or `git worktree remove` for it, and do not delete the directory.
+- A pooled slot may retain dependencies and build caches from earlier occupants. Treat them only as a speed-up: they do not mean services are running or that setup and validation may be skipped.
+
 ## Workflow
 1. Inspect issue and repository constraints
 - Read the issue details supplied by Vigilante and confirm the issue scope before coding.
